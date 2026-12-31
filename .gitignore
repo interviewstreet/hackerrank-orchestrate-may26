@@ -33,3 +33,6 @@ data/embeddings/
 *.db
 
 code/qdrant_data
+code/compare.py
+support_tickets/*.html
+support_tickets/sample_output.csv
