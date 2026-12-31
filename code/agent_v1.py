@@ -1,4 +1,7 @@
 import os
+import re
+
+import frontmatter
 from dotenv import load_dotenv
 from typing import Literal
 
@@ -8,13 +11,14 @@ from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain.agents.middleware import ToolCallLimitMiddleware
 
-from ingestor import CHUNK_SIZE, CHUNK_OVERLAP, EMBEDDING_MODEL, VECTOR_SIZE, load_client
+from ingestor import CHUNK_SIZE, CHUNK_OVERLAP, CORPUS_PATH, EMBEDDING_MODEL, VECTOR_SIZE, load_client
 
 load_dotenv()
 
 SEARCH_LIMIT=5
 GEMINI_MODEL=os.getenv("GEMINI_FLASH_LITE")
 COLLECTION_NAME="memory"
+MAX_ARTICLE_CHARS=30000
 
 def get_system_prompt_text():
     return """You are a support agent that replies to user tickets.
@@ -42,6 +46,8 @@ def get_system_prompt_text():
         Tools:
         - To find the relevant documents that answers about a question - Use the tool - "qdrant-find"
             - This tool can answer questions about support questions for any product
+        - To read a full article - Use the tool - "read_article"
+            - Pass the file path shown in the "qdrant-find" results
         - To record the found output fields to the system - Use tool - "record_result"
 
         Logic to come up with the output:
@@ -53,14 +59,19 @@ def get_system_prompt_text():
         If a ticket reports a problem but the product is unclear, treat it as about our products.
         
         Always search first, unless the ticket is completely unrelated to the three products.
-        If the results do not answer the question, search again with different words, upto 5 searches per ticket. If there is still no answer, escalate.
+        If the results do not answer the question, search again with different words, upto 5 searches per ticket. 
+        - If the documents answer only part of the question, reply with that part and say what is not covered. 
+        - Escalate only if they have nothing useful.
+        Search results are only small parts of an article. Before answering from an article, read it in full with "read_article", so that no steps, limits or notes are missed.
+        Questions about best practice, comparisons or pros and cons are rarely answered word for word. 
+        - Build the answer from what the documents say about the feature: its purpose, benefits, limits and notes.
 
         Use only facts from the documents. Never make up data, steps, phone numbers, links or policies.
 
         Value for attribute - status
         - escalated: an outage; or a person must act on an account, payment, score or security problem and the documents give no steps; or it is about our products but the documents don't answer
         it
-        - replied: the documents answer it, or it is out of scope, or it is only a greeting or thanks
+        - replied: the documents answer all or part of it, or or it is out of scope, or it is only a greeting or thanks
 
         Value for attribute - request_type
         - product_issue: a question or problem using a product
@@ -105,6 +116,23 @@ def create_find_tool(client):
 
     return find_tool
 
+@tool("read_article")
+def read_article_tool(file_path: str):
+    """Read one full support article. file_path is the path shown in the qdrant-find results."""
+
+    print("read_article_tool.file_path = ", file_path)
+
+    path = (CORPUS_PATH / file_path).resolve()
+
+    # only allow articles inside the data folder
+    if not path.is_relative_to(CORPUS_PATH.resolve()) or not path.is_file():
+        return "Article not found. Use a file path from the qdrant-find results."
+
+    text = frontmatter.load(path).content
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)|<img[^>]*>", "", text)  # remove image links
+
+    return text[:MAX_ARTICLE_CHARS]
+
 def run_config():
     return {
         "search_limit": SEARCH_LIMIT,
@@ -132,7 +160,7 @@ async def support_agent_v1(question):
         
         agent = create_agent(
             model=model,
-            tools=[find_tool, record_decision_tool],
+            tools=[find_tool, read_article_tool, record_decision_tool],
             system_prompt=get_system_prompt_text(),
             middleware=[ToolCallLimitMiddleware(tool_name="qdrant-find", run_limit=5)]
         )
